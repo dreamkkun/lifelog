@@ -5,19 +5,11 @@ import { BellRing, Loader2 } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import { useToast } from '@/components/ui/Toast';
 import { DEFAULT_EVENING_TIME, isValidTime } from '@/lib/push/schedule';
+import { disablePush, enablePush, getRegistration, isPushActive, pushConfigured, pushSupported } from '@/lib/push/client';
 import type { NotificationSettings as Settings } from '@/types/routine.types';
 
-const VAPID_PUBLIC_KEY = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ?? '';
 const MISSING_TABLE_HINT = '알림 설정 테이블이 아직 없어요. Supabase 에서 supabase/schema.sql 을 다시 실행해 주세요.';
 const isMissingTable = (message: string) => /notification_settings|push_subscriptions|schema cache|does not exist/i.test(message);
-
-function keyBytes(base64Url: string): Uint8Array<ArrayBuffer> {
-  const pad = '='.repeat((4 - (base64Url.length % 4)) % 4);
-  const raw = atob((base64Url + pad).replace(/-/g, '+').replace(/_/g, '/'));
-  const out = new Uint8Array(new ArrayBuffer(raw.length));
-  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-  return out;
-}
 
 type Support = 'checking' | 'ok' | 'unsupported' | 'unconfigured';
 
@@ -36,22 +28,18 @@ export default function NotificationSettings({ userId }: { userId: string }) {
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+    if (!pushSupported()) {
       setSupport('unsupported');
       return;
     }
-    if (!VAPID_PUBLIC_KEY) {
+    if (!pushConfigured()) {
       setSupport('unconfigured');
       return;
     }
     setSupport('ok');
     setPermission(Notification.permission);
-    try {
-      const reg = await navigator.serviceWorker.ready;
-      setSubscribed(!!(await reg.pushManager.getSubscription()));
-    } catch {
-      setSubscribed(false);
-    }
+    // navigator.serviceWorker.ready 를 기다리면 등록이 없을 때 영원히 멈추므로, 있는 등록만 바로 확인한다
+    setSubscribed(await isPushActive());
     const { data, error: err } = await createClient().from('notification_settings').select('*').eq('user_id', userId).maybeSingle();
     if (err) setError(isMissingTable(err.message) ? MISSING_TABLE_HINT : err.message);
     const row = (data as Settings | null) ?? null;
@@ -82,21 +70,9 @@ export default function NotificationSettings({ userId }: { userId: string }) {
     setBusy(true);
     setError(null);
     try {
-      const result = await Notification.requestPermission();
-      setPermission(result);
-      // 닫힌 경우(default)와 차단된 경우(denied)는 해결 방법이 달라서 따로 안내한다
-      if (result === 'denied') throw new Error('알림이 차단돼 있어요. 아래 방법으로 허용한 뒤 다시 켜 주세요.');
-      if (result !== 'granted') throw new Error('알림 허용 창에서 선택하지 않았어요. 스위치를 다시 켜고 뜨는 창에서 ‘허용’을 눌러 주세요. 창이 안 뜨면 주소창 오른쪽의 종 모양 아이콘이나 왼쪽 자물쇠에서 알림을 허용해 주세요.');
-      const reg = await navigator.serviceWorker.ready;
-      const sub =
-        (await reg.pushManager.getSubscription()) ??
-        (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(VAPID_PUBLIC_KEY) }));
-      const json = sub.toJSON();
-      if (!json.endpoint || !json.keys?.p256dh || !json.keys.auth) throw new Error('이 기기의 알림 정보를 만들지 못했어요.');
-      const { error: err } = await createClient()
-        .from('push_subscriptions')
-        .upsert({ user_id: userId, endpoint: json.endpoint, p256dh: json.keys.p256dh, auth: json.keys.auth }, { onConflict: 'endpoint' });
-      if (err) throw new Error(isMissingTable(err.message) ? MISSING_TABLE_HINT : err.message);
+      const result = await enablePush(userId);
+      setPermission(typeof Notification !== 'undefined' ? Notification.permission : 'default');
+      if (!result.ok) throw new Error(result.error);
       await saveSettings({ evening_enabled: true });
       setSubscribed(true);
       toast('저녁 기록 알림을 켰어요.');
@@ -111,16 +87,16 @@ export default function NotificationSettings({ userId }: { userId: string }) {
     setBusy(true);
     setError(null);
     try {
-      const reg = await navigator.serviceWorker.ready;
-      const sub = await reg.pushManager.getSubscription();
       // 영양제 알림을 쓰고 있으면 이 기기의 구독은 남겨 둔다(저녁 리마인드만 끈다)
-      const { count: supplementReminders } = await createClient().from('supplements').select('id', { count: 'exact', head: true }).eq('user_id', userId).eq('remind', true).eq('is_active', true);
-      if (sub && !(supplementReminders && supplementReminders > 0)) {
-        await createClient().from('push_subscriptions').delete().eq('endpoint', sub.endpoint);
-        await sub.unsubscribe();
-      }
+      const { count: supplementReminders } = await createClient()
+        .from('supplements')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', userId)
+        .eq('remind', true)
+        .eq('is_active', true);
+      if (!(supplementReminders && supplementReminders > 0)) await disablePush();
       await saveSettings({ evening_enabled: false }); // 명시적으로 끈 상태: 기본 시간으로도 보내지 않는다
-      setSubscribed(false);
+      setSubscribed(await isPushActive());
       toast('저녁 기록 알림을 껐어요.');
     } catch (e) {
       setError(e instanceof Error ? e.message : '알림을 끄지 못했어요.');
@@ -146,7 +122,7 @@ export default function NotificationSettings({ userId }: { userId: string }) {
 
   const testHere = async () => {
     try {
-      const reg = await navigator.serviceWorker.ready;
+      const reg = await getRegistration();
       await reg.showNotification('LifeLog', { body: '알림이 잘 와요. 이 기기에서 확인한 테스트예요.', icon: '/apple-touch-icon.png', tag: 'lifelog-test' });
     } catch {
       setError('테스트 알림을 띄우지 못했어요. 알림 권한을 확인해 주세요.');
