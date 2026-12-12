@@ -25,6 +25,7 @@ export default function NotificationSettings({ userId }: { userId: string }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [time, setTime] = useState('');
   const [busy, setBusy] = useState(false);
+  const [step, setStep] = useState('');
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
@@ -70,9 +71,10 @@ export default function NotificationSettings({ userId }: { userId: string }) {
     setBusy(true);
     setError(null);
     try {
-      const result = await enablePush(userId);
+      const result = await enablePush(userId, setStep);
       setPermission(typeof Notification !== 'undefined' ? Notification.permission : 'default');
       if (!result.ok) throw new Error(result.error);
+      setStep('설정 저장 중');
       await saveSettings({ evening_enabled: true });
       setSubscribed(true);
       toast('저녁 기록 알림을 켰어요.');
@@ -80,6 +82,7 @@ export default function NotificationSettings({ userId }: { userId: string }) {
       setError(e instanceof Error ? e.message : '알림을 켜지 못했어요.');
     } finally {
       setBusy(false);
+      setStep('');
     }
   };
 
@@ -208,6 +211,7 @@ export default function NotificationSettings({ userId }: { userId: string }) {
           <p>아이폰: 설정 → 알림 → LifeLog에서 알림 허용을 켜 주세요. 홈 화면에 추가한 앱으로 열어야 해요.</p>
         </div>
       )}
+      {busy && step && <p className="text-xs text-slate-500">{step}…</p>}
       {error && permission !== 'denied' && (
         <p role="alert" className="text-xs text-rose-600">
           {error}

@@ -65,7 +65,7 @@ export async function isPushActive(): Promise<boolean> {
 export type EnableResult = { ok: true } | { ok: false; error: string; permission: NotificationPermission };
 
 /** 권한을 묻고 구독을 저장한다. 실패하면 사용자에게 보여 줄 문구를 error 로 돌려준다. */
-export async function enablePush(userId: string): Promise<EnableResult> {
+export async function enablePush(userId: string, onStep?: (step: string) => void): Promise<EnableResult> {
   if (!pushSupported()) {
     return { ok: false, error: '이 브라우저에서는 알림을 받을 수 없어요. 아이폰은 홈 화면에 추가한 앱으로 열어야 해요(iOS 16.4 이상).', permission: 'default' };
   }
@@ -79,12 +79,19 @@ export async function enablePush(userId: string): Promise<EnableResult> {
     };
   }
 
-  const permission = await Notification.requestPermission();
+  onStep?.('알림 허용 확인 중');
+  let permission: NotificationPermission;
+  try {
+    permission = await timeout(Notification.requestPermission(), 30_000, '알림 허용 창이 응답하지 않아요. 앱을 완전히 닫았다가 다시 열고 시도해 주세요.');
+  } catch (e) {
+    return { ok: false, error: `[허용 오류] ${e instanceof Error ? e.message : String(e)}`, permission: Notification.permission };
+  }
   if (permission === 'denied') return { ok: false, error: '알림이 차단돼 있어요. 아래 방법으로 허용한 뒤 다시 켜 주세요.', permission };
   if (permission !== 'granted') {
     return { ok: false, error: '알림 허용 창에서 선택하지 않았어요. 다시 켜고 뜨는 창에서 ‘허용’을 눌러 주세요. 창이 안 뜨면 주소창의 종 모양 아이콘이나 자물쇠에서 알림을 허용해 주세요.', permission };
   }
 
+  onStep?.('서비스 워커 준비 중');
   let reg: ServiceWorkerRegistration;
   try {
     reg = await getRegistration();
@@ -92,10 +99,17 @@ export async function enablePush(userId: string): Promise<EnableResult> {
     return { ok: false, error: `[준비 오류] ${e instanceof Error ? e.message : String(e)}`, permission };
   }
 
+  onStep?.('이 기기 등록 중');
   let sub: PushSubscription;
   try {
-    const current = await reg.pushManager.getSubscription();
-    sub = current ?? (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: appKey }));
+    const current = await timeout(reg.pushManager.getSubscription(), 10_000, '기존 알림 정보를 읽지 못했어요.');
+    sub =
+      current ??
+      (await timeout(
+        reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: appKey }),
+        20_000,
+        '알림 서버(푸시 서비스) 응답이 없어요. 네트워크나 브라우저의 푸시 설정을 확인해 주세요.',
+      ));
   } catch (e) {
     const name = e instanceof DOMException ? e.name : '';
     const hint =
@@ -111,9 +125,22 @@ export async function enablePush(userId: string): Promise<EnableResult> {
   if (!json.endpoint || !json.keys?.p256dh || !json.keys.auth) {
     return { ok: false, error: '[등록 오류] 이 기기의 알림 정보를 만들지 못했어요.', permission };
   }
-  const { error } = await createClient()
-    .from('push_subscriptions')
-    .upsert({ user_id: userId, endpoint: json.endpoint, p256dh: json.keys.p256dh, auth: json.keys.auth }, { onConflict: 'endpoint' });
+  onStep?.('서버에 저장 중');
+  let error: { message: string } | null;
+  try {
+    const res = await timeout(
+      Promise.resolve(
+        createClient()
+          .from('push_subscriptions')
+          .upsert({ user_id: userId, endpoint: json.endpoint, p256dh: json.keys.p256dh, auth: json.keys.auth }, { onConflict: 'endpoint' }),
+      ),
+      15_000,
+      '서버 응답이 없어요. 네트워크를 확인해 주세요.',
+    );
+    error = res.error;
+  } catch (e) {
+    return { ok: false, error: `[저장 오류] ${e instanceof Error ? e.message : String(e)}`, permission };
+  }
   if (error) {
     const missing = /push_subscriptions|schema cache|does not exist/i.test(error.message);
     return { ok: false, error: missing ? '[저장 오류] 알림 테이블이 없어요. Supabase 에서 supabase/schema.sql 을 다시 실행해 주세요.' : `[저장 오류] ${error.message}`, permission };
